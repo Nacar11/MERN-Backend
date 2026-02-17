@@ -1,105 +1,87 @@
+const helmet = require('helmet');
 const { RATE_LIMIT } = require('../config/constants');
 
 /**
- * Security middleware configurations
+ * Request rate limiter — in-memory, per-IP
+ * Best for single-instance deployments and local dev.
+ * For Vercel serverless, consider Upstash Redis store.
+ * @param {number} maxRequests - Max requests per window
+ * @param {number} windowMs - Window duration in milliseconds
  */
-
-/**
- * Rate limiting configuration
- * Prevents brute force attacks
- */
-const createRateLimiter = (maxRequests = RATE_LIMIT.MAX_REQUESTS) => {
-  // Simple in-memory rate limiter
+const createRateLimiter = (maxRequests = RATE_LIMIT.WINDOW_MAX_REQUESTS, windowMs = RATE_LIMIT.WINDOW_MS) => {
   const requests = new Map();
+
+  // Cleanup stale entries every minute
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, data] of requests) {
+      if (now - data.startTime > windowMs) {
+        requests.delete(key);
+      }
+    }
+  }, 60000);
 
   return (req, res, next) => {
     const ip = req.ip || req.connection.remoteAddress;
     const now = Date.now();
-    const windowStart = now - RATE_LIMIT.WINDOW_MS;
+    const windowData = requests.get(ip);
 
-    // Get or initialize request log for this IP
-    if (!requests.has(ip)) {
-      requests.set(ip, []);
+    if (!windowData || now - windowData.startTime > windowMs) {
+      requests.set(ip, { count: 1, startTime: now });
+      return next();
     }
 
-    const requestLog = requests.get(ip);
-
-    // Filter out old requests outside the window
-    const recentRequests = requestLog.filter((timestamp) => timestamp > windowStart);
-    requests.set(ip, recentRequests);
-
-    // Check if limit exceeded
-    if (recentRequests.length >= maxRequests) {
+    if (windowData.count >= maxRequests) {
       return res.status(429).json({
         status: 'error',
         message: 'Too many requests, please try again later',
-        retryAfter: Math.ceil(RATE_LIMIT.WINDOW_MS / 1000),
       });
     }
 
-    // Add current request
-    recentRequests.push(now);
-    requests.set(ip, recentRequests);
-
+    windowData.count++;
     next();
   };
 };
 
 /**
- * CORS configuration
+ * Configure helmet security headers
+ * Returns helmet middleware with Social-specific settings
  */
-const corsOptions = {
-  origin: process.env.CLIENT_URL || '*',
-  credentials: true,
-  optionsSuccessStatus: 200,
+const configureHelmet = () => {
+  return helmet({
+    contentSecurityPolicy: false, // Disabled — we serve images via GridFS
+    crossOriginEmbedderPolicy: false, // Allow image embedding from API
+    crossOriginResourcePolicy: { policy: 'cross-origin' }, // Allow frontend to load images
+  });
 };
 
 /**
- * Security headers middleware
- * Basic implementation - in production, use helmet package
- */
-const securityHeaders = (req, res, next) => {
-  // Prevent clickjacking
-  res.setHeader('X-Frame-Options', 'DENY');
-  
-  // Prevent MIME type sniffing
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  
-  // Enable XSS protection
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  
-  // Referrer policy
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  
-  next();
-};
-
-/**
- * Request logging middleware
+ * Request logger — development only
+ * Logs method, URL, status code, and response time as structured JSON
  */
 const requestLogger = (req, res, next) => {
   const start = Date.now();
-  
+
   res.on('finish', () => {
-    const duration = Date.now() - start;
     const log = {
       method: req.method,
-      path: req.path,
+      url: req.originalUrl,
       status: res.statusCode,
-      duration: `${duration}ms`,
-      ip: req.ip || req.connection.remoteAddress,
+      duration: `${Date.now() - start}ms`,
+      ip: req.ip,
       timestamp: new Date().toISOString(),
     };
-    
-    console.log(JSON.stringify(log));
+
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(JSON.stringify(log));
+    }
   });
-  
+
   next();
 };
 
 module.exports = {
+  configureHelmet,
   createRateLimiter,
-  corsOptions,
-  securityHeaders,
   requestLogger,
 };

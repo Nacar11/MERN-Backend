@@ -13,6 +13,7 @@ const HTTP_STATUS = {
   CONFLICT: 409,
   UNPROCESSABLE_ENTITY: 422,
   INTERNAL_SERVER_ERROR: 500,
+  SERVICE_UNAVAILABLE: 503,
 };
 
 const TOKEN_EXPIRY = {
@@ -25,8 +26,20 @@ const BCRYPT_SALT_ROUNDS = 10;
 
 const RATE_LIMIT = {
   WINDOW_MS: 15 * 60 * 1000, // 15 minutes
-  MAX_REQUESTS: 100,
+  WINDOW_MAX_REQUESTS: 100,
   AUTH_MAX_REQUESTS: 5, // Stricter for auth endpoints
+};
+
+const UPLOAD_LIMITS = {
+  MAX_FILE_SIZE: 5 * 1024 * 1024, // 5MB
+  MAX_FILES_PER_POST: 5,
+  ALLOWED_MIMETYPES: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/heic', 'image/heif'],
+};
+
+const PAGINATION_DEFAULTS = {
+  PAGE: 1,
+  LIMIT: 10,
+  MAX_LIMIT: 100,
 };
 
 module.exports = {
@@ -34,4 +47,6 @@ module.exports = {
   TOKEN_EXPIRY,
   BCRYPT_SALT_ROUNDS,
   RATE_LIMIT,
+  UPLOAD_LIMITS,
+  PAGINATION_DEFAULTS,
 };
