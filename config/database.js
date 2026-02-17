@@ -1,40 +1,36 @@
 const mongoose = require('mongoose');
 
 /**
- * Database connection configuration
+ * Connect to MongoDB Atlas
+ * Configures connection pool, timeouts, and event handlers
  */
+let eventHandlersRegistered = false;
+
 const connectDB = async () => {
   try {
-    const options = {
+    const conn = await mongoose.connect(process.env.MONGO_URI, {
       maxPoolSize: 10,
       serverSelectionTimeoutMS: 5000,
       socketTimeoutMS: 45000,
-    };
+    });
 
-    const conn = await mongoose.connect(process.env.MONGO_URI, options);
+    // Register event handlers only once (prevents duplicates on serverless cold starts)
+    if (!eventHandlersRegistered) {
+      mongoose.connection.on('error', (err) => {
+        console.error(`MongoDB connection error: ${err}`);
+      });
+
+      mongoose.connection.on('disconnected', () => {
+        console.log('MongoDB disconnected');
+      });
+
+      eventHandlersRegistered = true;
+    }
 
     console.log(`MongoDB Connected: ${conn.connection.host}`);
-
-    // Handle connection events
-    mongoose.connection.on('error', (err) => {
-      console.error(`MongoDB connection error: ${err}`);
-    });
-
-    mongoose.connection.on('disconnected', () => {
-      console.warn('MongoDB disconnected');
-    });
-
-    // Graceful shutdown
-    process.on('SIGINT', async () => {
-      await mongoose.connection.close();
-      console.log('MongoDB connection closed through app termination');
-      process.exit(0);
-    });
-
-    return conn;
   } catch (error) {
     console.error(`Error connecting to MongoDB: ${error.message}`);
-    throw error; // Throw error instead of process.exit() for serverless compatibility
+    throw error;
   }
 };
 

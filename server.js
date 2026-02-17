@@ -1,13 +1,33 @@
 require('dotenv').config();
 
 const express = require('express');
+const cors = require('cors');
+const mongoose = require('mongoose');
 const connectDB = require('./config/database');
 const { errorHandler, notFound } = require('./middlewares/errorHandler');
-const { securityHeaders, requestLogger, createRateLimiter } = require('./middlewares/security');
+const { configureHelmet, requestLogger } = require('./middlewares/security');
+const ApiResponse = require('./utils/response');
+const swaggerUi = require('swagger-ui-express');
+const swaggerSpec = require('./config/swagger');
 
 // Import routes
 const userRoutes = require('./routes/user');
 const postRoutes = require('./routes/post');
+const usersRoutes = require('./routes/users');
+const followRoutes = require('./routes/follow');
+const interactionRoutes = require('./routes/interactions');
+
+/**
+ * Validate required environment variables before anything else
+ */
+const validateEnv = () => {
+  const required = ['MONGO_URI', 'SECRET'];
+  const missing = required.filter(key => !process.env[key]);
+  if (missing.length > 0) {
+    console.error(`❌ Missing required environment variables: ${missing.join(', ')}`);
+    process.exit(1);
+  }
+};
 
 /**
  * Initialize Express application
@@ -15,39 +35,26 @@ const postRoutes = require('./routes/post');
 const app = express();
 
 /**
- * Trust proxy - important for rate limiting and getting correct IP addresses
+ * Trust proxy — important for rate limiting and getting correct IP addresses
  */
 app.set('trust proxy', 1);
 
 /**
- * Security Middleware
+ * Security Middleware — helmet sets 15+ security headers
  */
-app.use(securityHeaders);
+app.use(configureHelmet());
 
 /**
- * CORS Middleware
+ * CORS Middleware — using cors package for reliability
  */
-app.use((req, res, next) => {
-  const allowedOrigins = process.env.CLIENT_URL 
-    ? process.env.CLIENT_URL.split(',') 
-    : ['*'];
-  
-  const origin = req.headers.origin;
-  if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  }
-  
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  
-  // Handle preflight
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-  
-  next();
-});
+app.use(cors({
+  origin: process.env.CLIENT_URL
+    ? process.env.CLIENT_URL.split(',').map(origin => origin.trim())
+    : '*',
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));
 
 /**
  * Body Parser Middleware
@@ -56,18 +63,20 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 /**
- * Request Logging
+ * Request ID Middleware — assigns unique ID for request tracing
+ */
+app.use((req, res, next) => {
+  req.id = require('crypto').randomUUID();
+  res.setHeader('X-Request-Id', req.id);
+  next();
+});
+
+/**
+ * Request Logging — development only
  */
 if (process.env.NODE_ENV !== 'production') {
   app.use(requestLogger);
 }
-
-/**
- * Rate Limiting - Global
- * Disabled for testing/development
- */
-// const globalLimiter = createRateLimiter();
-// app.use(globalLimiter);
 
 /**
  * Database Initialization for Serverless
@@ -77,27 +86,21 @@ let dbConnected = false;
 let dbPromise = null;
 
 const ensureDbConnected = async () => {
-  // If already connected, return immediately
   if (dbConnected) return;
-  
-  // If connection in progress, wait for it
   if (dbPromise) return dbPromise;
-  
-  // Start new connection
+
   dbPromise = (async () => {
     try {
       await connectDB();
       const { initGridFS } = require('./config/gridfs');
       initGridFS();
       dbConnected = true;
-      console.log('✅ Database and GridFS initialized for serverless');
     } catch (error) {
-      console.error('❌ Database initialization failed:', error);
-      dbPromise = null; // Reset to allow retry
+      dbPromise = null;
       throw error;
     }
   })();
-  
+
   return dbPromise;
 };
 
@@ -107,11 +110,7 @@ app.use(async (req, res, next) => {
     await ensureDbConnected();
     next();
   } catch (error) {
-    console.error('Database connection error:', error);
-    return res.status(503).json({
-      status: 'error',
-      message: 'Service temporarily unavailable. Database connection failed.'
-    });
+    ApiResponse.error(res, 'Service temporarily unavailable. Database connection failed.', 503);
   }
 });
 
@@ -119,77 +118,103 @@ app.use(async (req, res, next) => {
  * Root Endpoint
  */
 app.get('/', (req, res) => {
-  res.status(200).json({
-    status: 'success',
-    message: 'Social Backend API',
-    version: '1.0.0',
+  ApiResponse.success(res, {
+    name: 'Social Backend API',
+    version: '2.0.0',
     endpoints: {
       health: '/health',
-      users: '/api/user',
-      posts: '/api/posts'
-    }
-  });
+      docs: '/docs',
+      auth: '/api/user',
+      users: '/api/users',
+      posts: '/api/posts',
+    },
+  }, 'Social Backend API');
 });
 
 /**
- * Health Check Endpoint
+ * Health Check Endpoint — includes database connectivity status
  */
-app.get('/health', (req, res) => {
-  res.status(200).json({
-    status: 'success',
-    message: 'Server is running',
+app.get('/health', async (req, res) => {
+  const dbState = mongoose.connection.readyState;
+  const dbStatus = { 0: 'disconnected', 1: 'connected', 2: 'connecting', 3: 'disconnecting' };
+
+  ApiResponse.success(res, {
+    server: 'running',
+    database: dbStatus[dbState] || 'unknown',
+    uptime: process.uptime(),
     timestamp: new Date().toISOString(),
-  });
+  }, 'Health check');
+});
+
+/**
+ * Swagger API Documentation — accessible at /docs
+ */
+app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
+  customCss: '.swagger-ui .topbar { display: none }',
+  customSiteTitle: 'Social API Docs',
+}));
+app.get('/docs.json', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.send(swaggerSpec);
 });
 
 /**
  * API Routes
  */
 app.use('/api/user', userRoutes);
+app.use('/api/users', usersRoutes);
+app.use('/api/users', followRoutes);
 app.use('/api/posts', postRoutes);
+app.use('/api/posts', interactionRoutes);
 
 /**
- * 404 Handler - Must be after all routes
+ * 404 Handler — Must be after all routes
  */
 app.use(notFound);
 
 /**
- * Global Error Handler - Must be last
+ * Global Error Handler — Must be last
  */
 app.use(errorHandler);
 
 /**
- * Start Server
+ * Start Server (standalone mode — not Vercel)
  */
 const PORT = process.env.PORT || 4000;
 
 const startServer = async () => {
-  try {
-    // Connect to database
-    await connectDB();
+  // Validate environment before starting
+  validateEnv();
 
-    // Initialize GridFS after database connection
+  try {
+    await connectDB();
+    dbConnected = true;
+
     const { initGridFS } = require('./config/gridfs');
     initGridFS();
 
-    // Start listening
     const server = app.listen(PORT, () => {
       console.log(`
 ╔═══════════════════════════════════════╗
 ║   Server running on port ${PORT}        ║
-║   Environment: ${process.env.NODE_ENV || 'development'}           ║
+║   Environment: ${(process.env.NODE_ENV || 'development').padEnd(19)}║
 ║   Database: Connected                 ║
 ║   GridFS: Initialized                 ║
 ╚═══════════════════════════════════════╝
       `);
     });
 
-    // Graceful shutdown
+    // Centralized graceful shutdown
     const gracefulShutdown = async (signal) => {
       console.log(`\n${signal} received. Starting graceful shutdown...`);
-      
+
       server.close(async () => {
-        console.log('HTTP server closed');
+        try {
+          await mongoose.connection.close();
+          console.log('MongoDB connection closed');
+        } catch (error) {
+          console.error('Error closing MongoDB connection');
+        }
         process.exit(0);
       });
 
@@ -204,13 +229,12 @@ const startServer = async () => {
     process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
   } catch (error) {
-    console.error('Failed to start server:', error);
+    console.error('Failed to start server:', error.message);
     process.exit(1);
   }
 };
 
 // Only start server if running locally (not in Vercel)
-// In Vercel, the app is imported and Vercel handles the HTTP server
 if (require.main === module) {
   startServer();
 }
